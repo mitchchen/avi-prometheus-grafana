@@ -5,7 +5,7 @@ An agentless, strictly read-only observability kit for **VMware Avi Load Balance
 - **Strictly Read-Only Prometheus Exporter (`exporters/avi_exporter.py`):** Zero third-party Python dependencies (~14 MiB RAM), full TLS CA verification, session cookie management, `20s` cache, and strict `GET` allowlisting (`405` on write methods, `404` on arbitrary paths).
 - **Complete 6-Job Telemetry Coverage:** Native Avi Prometheus analytics + **per-interface multi-NIC Service Engine PPS/bandwidth** (`eth0`, `eth1`, ..., plus SE-wide totals) + **full runtime & inventory state** (`OPER_UP`/`OPER_DOWN`, missed SE heartbeats, VS-to-SE placement, licensed service cores %, pool member counts, and active controller alerts).
 - **9 Modern Grafana 11–13 Dashboards (`dashboards/*.json`):** Native `schemaVersion: 41` dashboards (no deprecated Angular `singlestat`/`graph` plugins), dynamic `${datasource}` Prometheus selector (works on both 1-click UI Import and GitOps file provisioning), click-to-drill-down navigation, and collapsible L7/SSL/WAF rows.
-- **10 Proactive Grafana Unified Alert Rules (`alerting/avi-alert-rules.yml`):** Ready-to-provision SLO and capacity rules across Virtual Services, Pools, Service Engines, Licensing, and Scrape Health.
+- **11 Proactive Grafana Unified Alert Rules (`alerting/avi-alert-rules.yml`):** Ready-to-provision SLO and capacity rules across Virtual Services, Pools, Service Engines, Licensing, and Scrape Health.
 - **Reference Architecture Guide PDF (`docs/VMware-Avi-Load-Balancer-Prometheus-Grafana-Architecture-Guide.pdf`):** Customer-ready 7-page architecture guide with vector data-flow & sequence diagrams.
 
 ---
@@ -50,7 +50,7 @@ flowchart LR
 
 ## Quick Start (Docker Compose — Step-by-Step)
 
-This launches the complete stack (`avi-exporter` + `prometheus` + `grafana` with all 9 Avi dashboards and 10 alert rules auto-provisioned) in ~5 minutes.
+This launches the complete stack (`avi-exporter` + `prometheus` + `grafana` with all 9 Avi dashboards and 11 alert rules auto-provisioned) in ~5 minutes.
 
 ### Prerequisites
 - A Linux or macOS host with **Docker** and **Docker Compose v2** (`docker compose version`).

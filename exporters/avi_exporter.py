@@ -52,8 +52,52 @@ SE_IF_METRICS = (
 )
 
 
+MAX_PAGINATION_PAGES = 100
+
+
 def _escape_label(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _normalize_https_authority(authority: str) -> str:
+    parsed = urllib.parse.urlsplit(f"https://{authority.strip()}")
+    if not parsed.hostname:
+        raise ValueError(f"invalid controller authority: {authority!r}")
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port = parsed.port
+    if port is None or port == 443:
+        return host
+    return f"{host}:{port}"
+
+
+def resolve_next_page_path(next_url: object, controller: str) -> str | None:
+    """Validate and extract a same-origin /api/ path+query from an Avi pagination link."""
+    if next_url is None or next_url == "":
+        return None
+    if not isinstance(next_url, str):
+        raise ValueError("invalid Avi pagination next link type")
+    raw = next_url.strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme:
+        if parsed.scheme.lower() != "https":
+            raise ValueError(f"refusing non-HTTPS Avi pagination URL: {raw}")
+    elif parsed.netloc:
+        raise ValueError(f"refusing scheme-relative Avi pagination URL: {raw}")
+
+    if parsed.netloc:
+        expected_auth = _normalize_https_authority(controller)
+        actual_auth = _normalize_https_authority(parsed.netloc)
+        if actual_auth != expected_auth:
+            raise ValueError(f"refusing cross-origin Avi pagination URL: {raw}")
+
+    if not parsed.path.startswith("/api/") or "/.." in parsed.path:
+        raise ValueError(f"refusing non-API Avi pagination path: {raw}")
+
+    return f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
 
 
 def unwrap_prometheus_text(raw: bytes) -> str:
@@ -259,7 +303,7 @@ def format_inventory_metrics(
     se_inventory: dict,
     se_groups: dict,
     pool_inventory: dict,
-    alerts_payload: dict,
+    alerts_payload: dict | None,
     default_tenant: str = "admin",
 ) -> str:
     """Emit Avi cluster, licensing, VS, SE, pool, and alert inventory gauges."""
@@ -458,16 +502,23 @@ def format_inventory_metrics(
         *pool_up_lines,
     ])
 
-    alert_counts = {"ALERT_HIGH": 0, "ALERT_MEDIUM": 0, "ALERT_LOW": 0}
-    for a in alerts_payload.get("results") or []:
-        lvl = str(a.get("level") or "ALERT_LOW")
-        alert_counts[lvl] = alert_counts.get(lvl, 0) + 1
+    alerts_ok = isinstance(alerts_payload, dict) and isinstance(alerts_payload.get("results"), list)
     lines.extend([
-        "# HELP avi_controller_alerts_count Active Avi controller alerts by severity level",
-        "# TYPE avi_controller_alerts_count gauge",
+        "# HELP avi_controller_alerts_scrape_success Whether active Avi controller alerts were collected successfully (1=ok, 0=error)",
+        "# TYPE avi_controller_alerts_scrape_success gauge",
+        f'avi_controller_alerts_scrape_success{{type="controller", tenant="{_escape_label(default_tenant)}"}} {1 if alerts_ok else 0}',
     ])
-    for lvl, cnt in sorted(alert_counts.items()):
-        lines.append(f'avi_controller_alerts_count{{type="controller", level="{_escape_label(lvl)}"}} {cnt}')
+    if alerts_ok and alerts_payload is not None:
+        alert_counts = {"ALERT_HIGH": 0, "ALERT_MEDIUM": 0, "ALERT_LOW": 0}
+        for a in alerts_payload.get("results") or []:
+            lvl = str(a.get("level") or "ALERT_LOW")
+            alert_counts[lvl] = alert_counts.get(lvl, 0) + 1
+        lines.extend([
+            "# HELP avi_controller_alerts_count Active Avi controller alerts by severity level",
+            "# TYPE avi_controller_alerts_count gauge",
+        ])
+        for lvl, cnt in sorted(alert_counts.items()):
+            lines.append(f'avi_controller_alerts_count{{type="controller", level="{_escape_label(lvl)}"}} {cnt}')
 
     return "\n".join(lines) + "\n"
 
@@ -563,6 +614,41 @@ class AviMetricsClient:
         raw = self._get_authed(path, tenant, "application/json")
         return json.loads(raw.decode("utf-8"))
 
+    def _get_paginated_json(self, path: str, tenant: str, max_pages: int = MAX_PAGINATION_PAGES) -> dict:
+        if max_pages < 1:
+            raise ValueError("max_pages must be >= 1")
+        combined_results: list[dict] = []
+        first_page: dict | None = None
+        seen_paths: set[str] = set()
+        next_path: str | None = path
+
+        for page_idx in range(max_pages):
+            assert next_path is not None
+            if next_path in seen_paths:
+                raise RuntimeError(f"Avi pagination loop detected on {next_path}")
+            seen_paths.add(next_path)
+
+            page = self._get_json(next_path, tenant)
+            if not isinstance(page, dict):
+                raise RuntimeError(f"Avi GET {next_path} returned non-object JSON")
+            results = page.get("results")
+            if not isinstance(results, list):
+                if page_idx == 0 and page.get("next") in (None, ""):
+                    return page
+                raise RuntimeError(f"Avi paginated response missing results list on {next_path}")
+
+            if first_page is None:
+                first_page = {k: v for k, v in page.items() if k != "next"}
+            combined_results.extend(results)
+            next_path = resolve_next_page_path(page.get("next"), self.controller)
+            if next_path is None:
+                merged = dict(first_page)
+                merged["count"] = len(combined_results)
+                merged["results"] = combined_results
+                return merged
+
+        raise RuntimeError(f"Avi pagination exceeded {max_pages} pages starting from {path}")
+
     def fetch_inventory_metrics(self, tenant: str | None = None) -> str:
         eff_tenant = (tenant or self.tenant).strip() or self.tenant
         with self._lock:
@@ -572,14 +658,15 @@ class AviMetricsClient:
                 license_ledger = self._get_json("/api/licensing/ledger/details", eff_tenant)
             except Exception:
                 license_ledger = {}
-            vs_inv = self._get_json("/api/virtualservice-inventory?page_size=200", eff_tenant)
-            se_inv = self._get_json("/api/serviceengine-inventory?page_size=200", eff_tenant)
-            se_groups = self._get_json("/api/serviceenginegroup?fields=max_vs_per_se&page_size=200", eff_tenant)
-            pool_inv = self._get_json("/api/pool-inventory?page_size=200", eff_tenant)
+            vs_inv = self._get_paginated_json("/api/virtualservice-inventory?page_size=200", eff_tenant)
+            se_inv = self._get_paginated_json("/api/serviceengine-inventory?page_size=200", eff_tenant)
+            se_groups = self._get_paginated_json("/api/serviceenginegroup?fields=max_vs_per_se&page_size=200", eff_tenant)
+            pool_inv = self._get_paginated_json("/api/pool-inventory?page_size=200", eff_tenant)
+            alerts: dict | None
             try:
-                alerts = self._get_json("/api/alert?page_size=100", eff_tenant)
+                alerts = self._get_paginated_json("/api/alert?page_size=100", eff_tenant)
             except Exception:
-                alerts = {}
+                alerts = None
         return format_inventory_metrics(
             cluster_runtime=cluster_runtime,
             cluster_version=cluster_version,
@@ -603,9 +690,8 @@ class AviMetricsClient:
         })
         metrics_path = f"/api/analytics/metrics/serviceengine?{qs}"
         with self._lock:
-            se_raw = self._get_authed("/api/serviceengine?page_size=200", eff_tenant, "application/json")
+            se_list = self._get_paginated_json("/api/serviceengine?page_size=200", eff_tenant)
             metrics_raw = self._get_authed(metrics_path, eff_tenant, "application/json")
-        se_list = json.loads(se_raw.decode("utf-8"))
         se_names = {
             str(se["uuid"]): str(se.get("name") or se["uuid"])
             for se in (se_list.get("results") or [])

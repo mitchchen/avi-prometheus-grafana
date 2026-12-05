@@ -155,7 +155,7 @@ groups:
             relativeTimeRange: { from: 300, to: 0 }
             datasourceUid: prometheus
             model:
-              expr: 'count by (instance) (avi_healthscore_health_score_value{type="serviceengine"} >= 80) or (0 * max by (instance) (avi_se_total_count))'
+              expr: 'count by (instance) (avi_healthscore_health_score_value{type="serviceengine"} >= 80) or (0 * max by (instance) (avi_se_total_count > 0) and (max by (instance) (avi_se_up_count) == 0 or count by (instance) (avi_healthscore_health_score_value{type="serviceengine"}) >= max by (instance) (avi_se_up_count)))'
               instant: true
               refId: A
           - refId: B
@@ -171,14 +171,48 @@ groups:
                   query: { params: [B] }
                   reducer: { type: last, params: [] }
                   type: query
-        noDataState: Alerting
+        noDataState: OK
         execErrState: Alerting
         for: 2m
         annotations:
           summary: 'Avi controller {{ $labels.instance }} has ZERO healthy Service Engines'
-          description: 'No Avi Service Engine has healthscore >= 80. Virtual Services are at risk.'
+          description: 'No Avi Service Engine on {{ $labels.instance }} is OPER_UP with healthscore >= 80. Virtual Services are at risk.'
         labels:
           severity: critical
+          domain: avi
+
+      - uid: avi-se-healthscore-missing
+        title: Avi Service Engine Health Score Telemetry Missing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              expr: 'max by (instance) (avi_se_up_count > 0) - (count by (instance) (avi_healthscore_health_score_value{type="serviceengine"}) or 0 * max by (instance) (avi_se_up_count > 0))'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              refId: B
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+                  operator: { type: and }
+                  query: { params: [B] }
+                  reducer: { type: last, params: [] }
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: 'Avi controller {{ $labels.instance }} is missing Service Engine healthscore telemetry'
+          description: '{{ printf "%.0f" $values.A.Value }} OPER_UP Service Engine(s) on {{ $labels.instance }} have no current avi_healthscore_health_score_value series.'
+        labels:
+          severity: warning
           domain: avi
 
       - uid: avi-se-health-degraded

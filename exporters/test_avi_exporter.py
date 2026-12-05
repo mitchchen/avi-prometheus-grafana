@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import http.client
 from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
 import threading
 import unittest
+from unittest import mock
 
 import avi_exporter
 
@@ -134,7 +137,220 @@ class AviExporterTest(unittest.TestCase):
         self.assertIn('avi_se_vs_count{uuid="se-1", type="serviceengine", tenant="admin", name="avi-se-01"} 1', text)
         self.assertIn('avi_se_vs_capacity_used_percent{uuid="se-1", type="serviceengine", tenant="admin", name="avi-se-01"} 10.00', text)
         self.assertIn('avi_pool_servers_up{uuid="pool-1", type="pool", tenant="admin", name="pool-app-443"} 2', text)
+        self.assertIn('avi_controller_alerts_scrape_success{type="controller", tenant="admin"} 1', text)
         self.assertIn('avi_controller_alerts_count{type="controller", level="ALERT_MEDIUM"} 1', text)
+
+    def test_alert_feed_failure_omits_counts_and_marks_scrape_failed(self) -> None:
+        client = avi_exporter.AviMetricsClient(
+            controller="avi-ctrl.example.test",
+            username="prometheus-ro",
+            password="synthetic-password",
+        )
+        responses: dict[str, dict | Exception] = {
+            "/api/cluster/runtime": {"node_states": [{"name": "node-1", "state": "CLUSTER_ACTIVE", "role": "CLUSTER_LEADER"}]},
+            "/api/cluster/version": {"Version": "32.1.4"},
+            "/api/licensing/ledger/details": {"tier_usages": []},
+            "/api/virtualservice-inventory?page_size=200": {"count": 0, "results": []},
+            "/api/serviceengine-inventory?page_size=200": {"count": 0, "results": []},
+            "/api/serviceenginegroup?fields=max_vs_per_se&page_size=200": {"count": 0, "results": []},
+            "/api/pool-inventory?page_size=200": {"count": 0, "results": []},
+            "/api/alert?page_size=100": TimeoutError("alert endpoint timed out"),
+        }
+
+        def fake_get_json(path: str, tenant: str) -> dict:
+            val = responses[path]
+            if isinstance(val, Exception):
+                raise val
+            return val
+
+        with mock.patch.object(client, "_get_json", side_effect=fake_get_json):
+            failed_text = client.fetch_inventory_metrics(tenant="admin")
+
+        self.assertIn('avi_controller_alerts_scrape_success{type="controller", tenant="admin"} 0', failed_text)
+        self.assertNotIn("avi_controller_alerts_count", failed_text)
+
+        responses["/api/alert?page_size=100"] = {"count": 0, "results": []}
+        with mock.patch.object(client, "_get_json", side_effect=fake_get_json):
+            empty_ok_text = client.fetch_inventory_metrics(tenant="admin")
+
+        self.assertIn('avi_controller_alerts_scrape_success{type="controller", tenant="admin"} 1', empty_ok_text)
+        self.assertIn('avi_controller_alerts_count{type="controller", level="ALERT_HIGH"} 0', empty_ok_text)
+        self.assertIn('avi_controller_alerts_count{type="controller", level="ALERT_MEDIUM"} 0', empty_ok_text)
+        self.assertIn('avi_controller_alerts_count{type="controller", level="ALERT_LOW"} 0', empty_ok_text)
+
+    def test_inventory_and_se_interface_follow_two_page_responses(self) -> None:
+        client = avi_exporter.AviMetricsClient(
+            controller="avi-ctrl.example.test",
+            username="prometheus-ro",
+            password="synthetic-password",
+        )
+        json_pages: dict[str, dict] = {
+            "/api/cluster/runtime": {"node_states": [{"name": "node-1", "state": "CLUSTER_ACTIVE", "role": "CLUSTER_LEADER"}]},
+            "/api/cluster/version": {"Version": "32.1.4"},
+            "/api/licensing/ledger/details": {"tier_usages": []},
+            "/api/virtualservice-inventory?page_size=200": {
+                "count": 2,
+                "next": "https://avi-ctrl.example.test:443/api/virtualservice-inventory?page=2&page_size=200",
+                "results": [
+                    {
+                        "config": {"uuid": "vs-1", "name": "vs-one"},
+                        "runtime": {
+                            "oper_status": {"state": "OPER_UP"},
+                            "percent_ses_up": 100,
+                            "vip_summary": [{"service_engine": [{"uuid": "se-2", "primary": True, "active_on_se": True}]}],
+                        },
+                    }
+                ],
+            },
+            "/api/virtualservice-inventory?page=2&page_size=200": {
+                "count": 2,
+                "results": [
+                    {
+                        "config": {"uuid": "vs-2", "name": "vs-two"},
+                        "runtime": {"oper_status": {"state": "OPER_DOWN"}, "percent_ses_up": 0, "vip_summary": []},
+                    }
+                ],
+            },
+            "/api/serviceengine-inventory?page_size=200": {
+                "count": 2,
+                "next": "/api/serviceengine-inventory?page=2&page_size=200",
+                "results": [
+                    {
+                        "config": {"uuid": "se-1", "name": "avi-se-01", "se_group_ref": "https://avi-ctrl.example.test/api/serviceenginegroup/seg-2"},
+                        "runtime": {"oper_status": {"state": "OPER_UP"}, "hb_status": {"num_hb_misses": 0}},
+                    }
+                ],
+            },
+            "/api/serviceengine-inventory?page=2&page_size=200": {
+                "count": 2,
+                "results": [
+                    {
+                        "config": {"uuid": "se-2", "name": "avi-se-02", "se_group_ref": "https://avi-ctrl.example.test/api/serviceenginegroup/seg-2"},
+                        "runtime": {"oper_status": {"state": "OPER_UP"}, "hb_status": {"num_hb_misses": 1}},
+                    }
+                ],
+            },
+            "/api/serviceenginegroup?fields=max_vs_per_se&page_size=200": {
+                "count": 2,
+                "next": "https://avi-ctrl.example.test/api/serviceenginegroup?fields=max_vs_per_se&page=2&page_size=200",
+                "results": [{"uuid": "seg-1", "max_vs_per_se": 10}],
+            },
+            "/api/serviceenginegroup?fields=max_vs_per_se&page=2&page_size=200": {
+                "count": 2,
+                "results": [{"uuid": "seg-2", "max_vs_per_se": 4}],
+            },
+            "/api/pool-inventory?page_size=200": {
+                "count": 2,
+                "next": "https://avi-ctrl.example.test/api/pool-inventory?page=2&page_size=200",
+                "results": [
+                    {
+                        "config": {"uuid": "pool-1", "name": "pool-one"},
+                        "runtime": {"oper_status": {"state": "OPER_UP"}, "num_servers": 1, "num_servers_enabled": 1, "num_servers_up": 1},
+                    }
+                ],
+            },
+            "/api/pool-inventory?page=2&page_size=200": {
+                "count": 2,
+                "results": [
+                    {
+                        "config": {"uuid": "pool-2", "name": "pool-two"},
+                        "runtime": {"oper_status": {"state": "OPER_UP"}, "num_servers": 2, "num_servers_enabled": 2, "num_servers_up": 2},
+                    }
+                ],
+            },
+            "/api/alert?page_size=100": {
+                "count": 2,
+                "next": "https://avi-ctrl.example.test/api/alert?page=2&page_size=100",
+                "results": [{"level": "ALERT_HIGH"}],
+            },
+            "/api/alert?page=2&page_size=100": {
+                "count": 2,
+                "results": [{"level": "ALERT_HIGH"}, {"level": "ALERT_LOW"}],
+            },
+            "/api/serviceengine?page_size=200": {
+                "count": 2,
+                "next": "https://avi-ctrl.example.test/api/serviceengine?page=2&page_size=200",
+                "results": [{"uuid": "se-1", "name": "avi-se-01"}],
+            },
+            "/api/serviceengine?page=2&page_size=200": {
+                "count": 2,
+                "results": [{"uuid": "se-2", "name": "avi-se-02"}],
+            },
+        }
+        analytics_payload = {
+            "results": [
+                {
+                    "entity_uuid": "se-2",
+                    "series": [
+                        {"header": {"name": "se_if.avg_rx_pkts", "obj_id": "eth0", "tenant_uuid": "admin"}, "data": [{"value": 12.0}]}
+                    ],
+                }
+            ]
+        }
+
+        def fake_get_authed(path: str, tenant: str, accept: str) -> bytes:
+            if path.startswith("/api/analytics/metrics/serviceengine?"):
+                return json.dumps(analytics_payload).encode("utf-8")
+            return json.dumps(json_pages[path]).encode("utf-8")
+
+        with mock.patch.object(client, "_get_authed", side_effect=fake_get_authed):
+            inv_text = client.fetch_inventory_metrics(tenant="admin")
+            se_if_text = client.fetch_se_interface_metrics(tenant="admin")
+
+        self.assertIn('avi_vs_total_count{type="controller", tenant="admin"} 2', inv_text)
+        self.assertIn('avi_vs_up_count{type="controller", tenant="admin"} 1', inv_text)
+        self.assertIn('avi_vs_oper_status{uuid="vs-2", type="virtualservice", tenant="admin", name="vs-two", state="OPER_DOWN"} 0', inv_text)
+        self.assertIn('avi_vs_hosted_on_se{uuid="vs-1", type="virtualservice", tenant="admin", name="vs-one", se_name="avi-se-02", primary="true"} 1', inv_text)
+        self.assertIn('avi_se_total_count{type="controller", tenant="admin"} 2', inv_text)
+        self.assertIn('avi_se_up_count{type="controller", tenant="admin"} 2', inv_text)
+        self.assertIn('avi_se_vs_capacity_used_percent{uuid="se-2", type="serviceengine", tenant="admin", name="avi-se-02"} 25.00', inv_text)
+        self.assertIn('avi_pool_servers_up{uuid="pool-2", type="pool", tenant="admin", name="pool-two"} 2', inv_text)
+        self.assertIn('avi_controller_alerts_count{type="controller", level="ALERT_HIGH"} 2', inv_text)
+        self.assertIn('avi_controller_alerts_count{type="controller", level="ALERT_LOW"} 1', inv_text)
+        self.assertIn('avi_se_interface_rx_pps{uuid="se-2", type="serviceengine", tenant="admin", name="avi-se-02", interface="eth0"} 12.000000', se_if_text)
+
+    def test_pagination_rejects_cross_origin_loops_and_page_overflow(self) -> None:
+        for bad_next in (
+            "https://other-host.example.test/api/pool-inventory?page=2",
+            "http://avi-ctrl.example.test/api/pool-inventory?page=2",
+            "//avi-ctrl.example.test/api/pool-inventory?page=2",
+            "https://avi-ctrl.example.test/login",
+            "/api/../login",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_next}"):
+                avi_exporter.resolve_next_page_path(bad_next, "avi-ctrl.example.test")
+
+        client = avi_exporter.AviMetricsClient(
+            controller="avi-ctrl.example.test",
+            username="prometheus-ro",
+            password="synthetic-password",
+        )
+        with mock.patch.object(
+            client,
+            "_get_json",
+            side_effect=lambda path, tenant: {"results": [{"id": path}], "next": "https://avi-ctrl.example.test/api/pool?page=1"},
+        ):
+            with self.assertRaisesRegex(RuntimeError, "loop"):
+                client._get_paginated_json("/api/pool?page=1", "admin", max_pages=5)
+
+        def endless_pages(path: str, tenant: str) -> dict:
+            page_num = int(path.split("page=")[-1])
+            return {"results": [{"page": page_num}], "next": f"https://avi-ctrl.example.test/api/pool?page={page_num + 1}"}
+
+        with mock.patch.object(client, "_get_json", side_effect=endless_pages):
+            with self.assertRaisesRegex(RuntimeError, "exceeded 3 pages"):
+                client._get_paginated_json("/api/pool?page=1", "admin", max_pages=3)
+
+    def test_alert_rules_guard_missing_se_healthscores(self) -> None:
+        rules_path = Path(__file__).resolve().parent.parent / "alerting" / "avi-alert-rules.yml"
+        rules_text = rules_path.read_text(encoding="utf-8")
+        self.assertIn("uid: avi-no-healthy-se", rules_text)
+        self.assertNotIn("or (0 * max by (instance) (avi_se_total_count))'", rules_text)
+        self.assertIn(
+            'count by (instance) (avi_healthscore_health_score_value{type="serviceengine"}) >= max by (instance) (avi_se_up_count)',
+            rules_text,
+        )
+        self.assertIn("uid: avi-se-healthscore-missing", rules_text)
 
     def test_blocks_writes_and_arbitrary_paths(self) -> None:
         client = FakeAviClient()
