@@ -701,11 +701,17 @@ class AviMetricsClient:
         return format_se_interface_metrics(analytics, se_names, default_tenant=eff_tenant)
 
 
+MAX_CACHE_ENTRIES = 64
+
+
 def make_handler(client: AviMetricsClient, cache_ttl: float = CACHE_TTL):
     cache_lock = threading.Lock()
     cache: dict[tuple[str, str], tuple[float, str]] = {}
 
     class Handler(BaseHTTPRequestHandler):
+        _cache = cache
+        _cache_lock = cache_lock
+
         def _send_text(self, status: int, text: str, content_type: str = "text/plain; charset=utf-8") -> None:
             body = text.encode("utf-8")
             self.send_response(status)
@@ -734,11 +740,14 @@ def make_handler(client: AviMetricsClient, cache_ttl: float = CACHE_TTL):
             cache_key = (entity, tenant)
 
             now = time.monotonic()
+            cached_body: str | None = None
             with cache_lock:
                 entry = cache.get(cache_key)
                 if entry is not None and (now - entry[0]) <= cache_ttl:
-                    self._send_text(200, entry[1], "text/plain; version=0.0.4; charset=utf-8")
-                    return
+                    cached_body = entry[1]
+            if cached_body is not None:
+                self._send_text(200, cached_body, "text/plain; version=0.0.4; charset=utf-8")
+                return
 
             try:
                 body = client.fetch_metrics(entity, tenant=tenant)
@@ -748,8 +757,15 @@ def make_handler(client: AviMetricsClient, cache_ttl: float = CACHE_TTL):
                 self._send_text(502, f"# avi-exporter upstream error ({entity})\n")
                 return
 
+            store_now = time.monotonic()
             with cache_lock:
-                cache[cache_key] = (time.monotonic(), body)
+                expired_keys = [k for k, (ts, _) in cache.items() if (store_now - ts) > cache_ttl]
+                for k in expired_keys:
+                    del cache[k]
+                if cache_key not in cache and len(cache) >= MAX_CACHE_ENTRIES:
+                    oldest_key = min(cache, key=lambda k: cache[k][0])
+                    del cache[oldest_key]
+                cache[cache_key] = (store_now, body)
             self._send_text(200, body, "text/plain; version=0.0.4; charset=utf-8")
 
         def do_POST(self) -> None:

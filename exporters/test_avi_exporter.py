@@ -372,6 +372,115 @@ class AviExporterTest(unittest.TestCase):
         self.assertEqual(status, 502)
         self.assertIn("upstream error", body)
 
+    def test_f04_blocked_wfile_write_does_not_hold_cache_lock(self) -> None:
+        client = FakeAviClient()
+        base_cls = avi_exporter.make_handler(client, cache_ttl=60.0)
+        entered_write = threading.Event()
+        release_write = threading.Event()
+        block_slow_a = [False]
+
+        class BlockingWriteHandler(base_cls):
+            def _send_text(
+                self,
+                status: int,
+                text: str,
+                content_type: str = "text/plain; charset=utf-8",
+            ) -> None:
+                if block_slow_a[0] and 'tenant="slow-a"' in text and not entered_write.is_set():
+                    orig_write = self.wfile.write
+
+                    def slow_write(data: bytes):
+                        entered_write.set()
+                        release_write.wait(5)
+                        return orig_write(data)
+
+                    self.wfile.write = slow_write  # type: ignore[method-assign]
+                super()._send_text(status, text, content_type)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), BlockingWriteHandler)
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+
+        # Prime key A in cache
+        status_prime, _ = self._req(port, "GET", "/metrics/controller?tenant=slow-a")
+        self.assertEqual(status_prime, 200)
+
+        # Trigger a cached read on key A whose wfile.write blocks
+        block_slow_a[0] = True
+        slow_result: list[tuple[int, str]] = []
+        slow_done = threading.Event()
+
+        def fetch_slow_a() -> None:
+            try:
+                slow_result.append(self._req(port, "GET", "/metrics/controller?tenant=slow-a"))
+            finally:
+                slow_done.set()
+
+        t = threading.Thread(target=fetch_slow_a, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(entered_write.wait(3), "cached response never entered wfile.write")
+            self.assertFalse(slow_done.is_set())
+
+            # Concurrent cache miss/write AND cache hit/read on key B must complete without blocking
+            status_b1, body_b1 = self._req(port, "GET", "/metrics/pool?tenant=fast-b")
+            self.assertEqual(status_b1, 200)
+            self.assertIn('tenant="fast-b"', body_b1)
+
+            calls_after_b1 = len(client.calls)
+            status_b2, body_b2 = self._req(port, "GET", "/metrics/pool?tenant=fast-b")
+            self.assertEqual(status_b2, 200)
+            self.assertEqual(body_b2, body_b1)
+            self.assertEqual(len(client.calls), calls_after_b1)
+        finally:
+            release_write.set()
+
+        self.assertTrue(slow_done.wait(3))
+        t.join(timeout=2)
+        self.assertEqual(slow_result[0][0], 200)
+
+    def test_f05_cache_evicts_expired_and_caps_at_64_entries(self) -> None:
+        client = FakeAviClient()
+        fake_now = [100.0]
+        handler_cls = avi_exporter.make_handler(client, cache_ttl=10.0)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+
+        with mock.patch.object(avi_exporter.time, "monotonic", side_effect=lambda: fake_now[0]):
+            # Insert 10 keys at t=100.0
+            for i in range(10):
+                status, _ = self._req(port, "GET", f"/metrics/controller?tenant=exp-{i}")
+                self.assertEqual(status, 200)
+            self.assertEqual(len(handler_cls._cache), 10)
+
+            # Advance past TTL (100.0 + 10.0 < 115.0) and insert 1 fresh key -> expired keys evicted
+            fake_now[0] = 115.0
+            status, _ = self._req(port, "GET", "/metrics/controller?tenant=fresh")
+            self.assertEqual(status, 200)
+            self.assertEqual(set(handler_cls._cache.keys()), {("controller", "fresh")})
+
+            # Insert 80 distinct non-expired tenant keys -> bounded at 64, oldest evicted
+            for i in range(80):
+                fake_now[0] = 200.0 + (i * 0.05)
+                status, _ = self._req(port, "GET", f"/metrics/controller?tenant=t-{i:03d}")
+                self.assertEqual(status, 200)
+                self.assertLessEqual(len(handler_cls._cache), 64)
+
+            self.assertEqual(len(handler_cls._cache), 64)
+            self.assertNotIn(("controller", "fresh"), handler_cls._cache)
+            for evicted_idx in range(16):
+                self.assertNotIn(("controller", f"t-{evicted_idx:03d}"), handler_cls._cache)
+            for kept_idx in range(16, 80):
+                self.assertIn(("controller", f"t-{kept_idx:03d}"), handler_cls._cache)
+
+
 
 if __name__ == "__main__":
     unittest.main()
