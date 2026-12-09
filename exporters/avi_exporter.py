@@ -20,10 +20,11 @@ Zero third-party dependencies (Python 3.10+ standard library only).
 from __future__ import annotations
 
 import http.client
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 import ssl
 import sys
 import threading
@@ -39,6 +40,12 @@ AVI_TENANT = os.environ.get("AVI_TENANT", "admin").strip()
 AVI_CA_FILE = os.environ.get("AVI_CA_FILE", "").strip()
 AVI_TIMEOUT = float(os.environ.get("AVI_TIMEOUT", "40"))
 CACHE_TTL = float(os.environ.get("AVI_CACHE_TTL", "20"))
+AVI_ALLOWED_TENANTS_RAW = os.environ.get("AVI_ALLOWED_TENANTS", "").strip()
+
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+LOGIN_BACKOFF_INITIAL_SEC = 15.0
+LOGIN_BACKOFF_MAX_SEC = 300.0
+TENANT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
 PROM_ENTITIES = frozenset({"controller", "serviceengine", "virtualservice", "pool"})
 ALLOWED_ENTITIES = PROM_ENTITIES | frozenset({"serviceengine_interfaces", "inventory"})
@@ -545,6 +552,8 @@ class AviMetricsClient:
         self.ssl_context = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
         self._lock = threading.Lock()
         self._cookies: dict[str, str] = {}
+        self._login_failures = 0
+        self._login_blocked_until = 0.0
 
     def _request(self, method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
         conn = http.client.HTTPSConnection(self.controller, timeout=self.timeout, context=self.ssl_context)
@@ -556,39 +565,62 @@ class AviMetricsClient:
         if headers:
             req_headers.update(headers)
         if self._cookies:
-            req_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self._cookies.items())
+            req_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self._cookies.items() if v)
         try:
             conn.request(method, path, body=body, headers=req_headers)
             resp = conn.getresponse()
-            data = resp.read()
+            data = resp.read(MAX_RESPONSE_BYTES + 1)
+            if len(data) > MAX_RESPONSE_BYTES:
+                raise RuntimeError(f"Avi response for {path} exceeded {MAX_RESPONSE_BYTES} bytes")
             for line in resp.msg.get_all("Set-Cookie") or []:
-                for k, morsel in SimpleCookie(line).items():
-                    self._cookies[k] = morsel.value
+                try:
+                    parsed_cookie = SimpleCookie()
+                    parsed_cookie.load(line)
+                except CookieError:
+                    continue
+                for k, morsel in parsed_cookie.items():
+                    if not morsel.value or str(morsel["max-age"]).strip() == "0":
+                        self._cookies.pop(k, None)
+                    else:
+                        self._cookies[k] = morsel.value
             return resp.status, data
         finally:
             conn.close()
 
     def _login(self) -> None:
+        now = time.monotonic()
+        if now < self._login_blocked_until:
+            wait_s = round(self._login_blocked_until - now, 1)
+            raise RuntimeError(
+                f"Avi login suppressed for {wait_s}s after {self._login_failures} failed attempt(s) to prevent account lockout"
+            )
         self._cookies.clear()
         payload = json.dumps({"username": self.username, "password": self.password}).encode("utf-8")
-        status, data = self._request(
+        status, _data = self._request(
             "POST",
             "/login",
             body=payload,
             headers={"Content-Type": "application/json", "Accept": "application/json"},
         )
-        if status != 200 or "sessionid" not in self._cookies:
-            raise RuntimeError(f"Avi login failed with HTTP {status}: {data[:200].decode('utf-8', 'replace')}")
+        if status != 200 or not self._cookies.get("sessionid"):
+            if status in (401, 403):
+                self._login_failures += 1
+                backoff = min(LOGIN_BACKOFF_MAX_SEC, LOGIN_BACKOFF_INITIAL_SEC * (2 ** (self._login_failures - 1)))
+                self._login_blocked_until = time.monotonic() + backoff
+            raise RuntimeError(f"Avi login failed with HTTP {status}")
+        self._login_failures = 0
+        self._login_blocked_until = 0.0
 
     def _get_authed(self, path: str, tenant: str, accept: str) -> bytes:
-        if not self._cookies:
+        if not self._cookies.get("sessionid"):
             self._login()
         status, data = self._request(
             "GET",
             path,
             headers={"Accept": accept, "X-Avi-Tenant": tenant},
         )
-        if status in (401, 403, 419):
+        # Re-authenticate only on session expiry (401/419), never on 403 RBAC permission denial.
+        if status in (401, 419):
             self._login()
             status, data = self._request(
                 "GET",
@@ -704,11 +736,26 @@ class AviMetricsClient:
 MAX_CACHE_ENTRIES = 64
 
 
-def make_handler(client: AviMetricsClient, cache_ttl: float = CACHE_TTL):
+def _parse_allowed_tenants(raw: str) -> frozenset[str] | None:
+    items = frozenset(part.strip() for part in raw.split(",") if part.strip())
+    return items or None
+
+
+class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+def make_handler(
+    client: AviMetricsClient,
+    cache_ttl: float = CACHE_TTL,
+    allowed_tenants: frozenset[str] | None = None,
+):
     cache_lock = threading.Lock()
     cache: dict[tuple[str, str], tuple[float, str]] = {}
+    inflight_locks: dict[tuple[str, str], threading.Lock] = {}
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30
         _cache = cache
         _cache_lock = cache_lock
 
@@ -737,36 +784,63 @@ def make_handler(client: AviMetricsClient, cache_ttl: float = CACHE_TTL):
 
             query = urllib.parse.parse_qs(parsed.query)
             tenant = (query.get("tenant") or [client.tenant])[0].strip() or client.tenant
+            if not TENANT_NAME_RE.fullmatch(tenant):
+                self._send_text(400, "invalid tenant parameter\n")
+                return
+            if allowed_tenants is not None and tenant not in allowed_tenants:
+                self._send_text(403, "tenant not allowlisted\n")
+                return
             cache_key = (entity, tenant)
 
             now = time.monotonic()
             cached_body: str | None = None
+            key_lock: threading.Lock | None = None
             with cache_lock:
                 entry = cache.get(cache_key)
                 if entry is not None and (now - entry[0]) <= cache_ttl:
                     cached_body = entry[1]
+                else:
+                    key_lock = inflight_locks.get(cache_key)
+                    if key_lock is None:
+                        key_lock = threading.Lock()
+                        inflight_locks[cache_key] = key_lock
             if cached_body is not None:
                 self._send_text(200, cached_body, "text/plain; version=0.0.4; charset=utf-8")
                 return
 
+            assert key_lock is not None
             try:
-                body = client.fetch_metrics(entity, tenant=tenant)
-            except Exception as exc:  # noqa: BLE001 - exporter must stay alive when controller is down/rebooting
-                sys.stderr.write(f"avi-exporter error ({entity}): {type(exc).__name__}: {exc}\n")
-                sys.stderr.flush()
-                self._send_text(502, f"# avi-exporter upstream error ({entity})\n")
-                return
+                with key_lock:
+                    recheck_now = time.monotonic()
+                    with cache_lock:
+                        entry = cache.get(cache_key)
+                        if entry is not None and (recheck_now - entry[0]) <= cache_ttl:
+                            cached_body = entry[1]
+                    if cached_body is None:
+                        try:
+                            body = client.fetch_metrics(entity, tenant=tenant)
+                        except Exception as exc:  # noqa: BLE001 - exporter must stay alive when controller is down/rebooting
+                            sys.stderr.write(f"avi-exporter error ({entity}): {type(exc).__name__}: {exc}\n")
+                            sys.stderr.flush()
+                            self._send_text(502, f"# avi-exporter upstream error ({entity})\n")
+                            return
 
-            store_now = time.monotonic()
-            with cache_lock:
-                expired_keys = [k for k, (ts, _) in cache.items() if (store_now - ts) > cache_ttl]
-                for k in expired_keys:
-                    del cache[k]
-                if cache_key not in cache and len(cache) >= MAX_CACHE_ENTRIES:
-                    oldest_key = min(cache, key=lambda k: cache[k][0])
-                    del cache[oldest_key]
-                cache[cache_key] = (store_now, body)
-            self._send_text(200, body, "text/plain; version=0.0.4; charset=utf-8")
+                        store_now = time.monotonic()
+                        with cache_lock:
+                            expired_keys = [k for k, (ts, _) in cache.items() if (store_now - ts) > cache_ttl]
+                            for k in expired_keys:
+                                del cache[k]
+                            if cache_key not in cache and len(cache) >= MAX_CACHE_ENTRIES:
+                                oldest_key = min(cache, key=lambda k: cache[k][0])
+                                del cache[oldest_key]
+                            cache[cache_key] = (store_now, body)
+                        cached_body = body
+            finally:
+                with cache_lock:
+                    if inflight_locks.get(cache_key) is key_lock and not key_lock.locked():
+                        inflight_locks.pop(cache_key, None)
+
+            self._send_text(200, cached_body, "text/plain; version=0.0.4; charset=utf-8")
 
         def do_POST(self) -> None:
             self._send_text(405, "method not allowed\n")
@@ -788,7 +862,7 @@ def make_handler(client: AviMetricsClient, cache_ttl: float = CACHE_TTL):
 
 def main() -> None:
     username = os.environ.get("AVI_USERNAME", "").strip()
-    password = os.environ.get("AVI_PASSWORD", "").strip()
+    password = os.environ.get("AVI_PASSWORD", "").rstrip("\r\n")
     if not AVI_CONTROLLER or not username or not password:
         sys.stderr.write("AVI_CONTROLLER, AVI_USERNAME, and AVI_PASSWORD must be set\n")
         sys.exit(2)
@@ -802,7 +876,11 @@ def main() -> None:
         ca_file=AVI_CA_FILE,
         timeout=AVI_TIMEOUT,
     )
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), make_handler(client, cache_ttl=CACHE_TTL))
+    allowed_tenants = _parse_allowed_tenants(AVI_ALLOWED_TENANTS_RAW)
+    server = _DaemonThreadingHTTPServer(
+        ("0.0.0.0", PORT),
+        make_handler(client, cache_ttl=CACHE_TTL, allowed_tenants=allowed_tenants),
+    )
     server.serve_forever()
 
 

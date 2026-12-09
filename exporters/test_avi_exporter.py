@@ -480,6 +480,119 @@ class AviExporterTest(unittest.TestCase):
             for kept_idx in range(16, 80):
                 self.assertIn(("controller", f"t-{kept_idx:03d}"), handler_cls._cache)
 
+    def test_403_does_not_relogin_and_401_login_failure_backs_off(self) -> None:
+        client = avi_exporter.AviMetricsClient(
+            controller="avi-ctrl.example.test",
+            username="prometheus-ro",
+            password="  leading-and-trailing-space-pw  ",
+        )
+        calls: list[tuple[str, str]] = []
+
+        def fake_request(method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None):
+            calls.append((method, path))
+            if path == "/login":
+                payload = json.loads((body or b"{}").decode("utf-8"))
+                self.assertEqual(payload["password"], "  leading-and-trailing-space-pw  ")
+                client._cookies["sessionid"] = "sess-valid"
+                return 200, b'{"ok":true}'
+            if path == "/api/licensing/ledger/details":
+                return 403, b'{"error":"forbidden"}'
+            return 200, b'{"Version":"32.1.4"}'
+
+        with mock.patch.object(client, "_request", side_effect=fake_request):
+            self.assertEqual(client._get_json("/api/cluster/version", "admin"), {"Version": "32.1.4"})
+            with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
+                client._get_json("/api/licensing/ledger/details", "admin")
+
+        # Only ONE /login call occurred; 403 did NOT clear cookies or trigger a second /login
+        self.assertEqual([c for c in calls if c == ("POST", "/login")], [("POST", "/login")])
+        self.assertEqual(client._cookies.get("sessionid"), "sess-valid")
+
+        # Verify /login 401 exponential backoff prevents login storms
+        bad_client = avi_exporter.AviMetricsClient(
+            controller="avi-ctrl.example.test",
+            username="prometheus-ro",
+            password="wrong",
+        )
+        login_posts = [0]
+        fake_clock = [500.0]
+
+        def fail_login(method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None):
+            login_posts[0] += 1
+            return 401, b'{"error":"invalid credentials"}'
+
+        with (
+            mock.patch.object(bad_client, "_request", side_effect=fail_login),
+            mock.patch.object(avi_exporter.time, "monotonic", side_effect=lambda: fake_clock[0]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
+                bad_client._get_authed("/api/cluster/version", "admin", "application/json")
+            self.assertEqual(login_posts[0], 1)
+
+            # Immediate second scrape during cooldown is suppressed without hitting /login again
+            fake_clock[0] = 505.0
+            with self.assertRaisesRegex(RuntimeError, "suppressed"):
+                bad_client._get_authed("/api/cluster/version", "admin", "application/json")
+            self.assertEqual(login_posts[0], 1)
+
+            # After 15s cooldown expires, one retry is permitted
+            fake_clock[0] = 516.0
+            with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
+                bad_client._get_authed("/api/cluster/version", "admin", "application/json")
+            self.assertEqual(login_posts[0], 2)
+
+    def test_tenant_validation_allowlist_and_singleflight_coalescing(self) -> None:
+        client = FakeAviClient()
+        handler_cls = avi_exporter.make_handler(
+            client,
+            cache_ttl=60.0,
+            allowed_tenants=frozenset({"admin", "team-a"}),
+        )
+        server = avi_exporter._DaemonThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+
+        self.assertEqual(handler_cls.timeout, 30)
+        self.assertTrue(server.daemon_threads)
+
+        # Invalid tenant syntax -> 400
+        status_bad, _ = self._req(port, "GET", "/metrics/pool?tenant=bad%20tenant!")
+        self.assertEqual(status_bad, 400)
+
+        # Valid syntax but not in allowlist -> 403
+        status_unauth, _ = self._req(port, "GET", "/metrics/pool?tenant=team-b")
+        self.assertEqual(status_unauth, 403)
+        self.assertEqual(client.calls, [])
+
+        # Concurrent cache misses for the same allowlisted key coalesce into 1 upstream fetch
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_fetch(entity: str, tenant: str | None = None) -> str:
+            client.calls.append((entity, tenant))
+            entered.set()
+            release.wait(3)
+            return f'avi_test_metric{{type="{entity}",tenant="{tenant}"}} 1.0\n'
+
+        results: list[tuple[int, str]] = []
+        with mock.patch.object(client, "fetch_metrics", side_effect=slow_fetch):
+            t1 = threading.Thread(target=lambda: results.append(self._req(port, "GET", "/metrics/pool?tenant=team-a")))
+            t2 = threading.Thread(target=lambda: results.append(self._req(port, "GET", "/metrics/pool?tenant=team-a")))
+            t1.start()
+            self.assertTrue(entered.wait(2))
+            t2.start()
+            threading.Event().wait(0.05)
+            release.set()
+            t1.join(timeout=3)
+            t2.join(timeout=3)
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual([s for s, _ in results], [200, 200])
+        self.assertEqual(client.calls, [("pool", "team-a")])
+
 
 
 if __name__ == "__main__":
